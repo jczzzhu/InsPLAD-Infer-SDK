@@ -1,6 +1,13 @@
 # InsPLAD-Infer-SDK: C++17 Dual-Backend Vision Inference SDK (TensorRT 11.5 & ONNX Runtime)
 
-A standalone, production-oriented **C++17 / CUDA** object detection inference SDK built for high-resolution (`640×640` / `384×384`) NMS-free YOLOv10s power-line inspection deployment. Designed around strict **RAII** resource ownership, a unified dual-backend abstraction (`TensorRTEngine` + `OrtEngine`), fused CUDA preprocessing, TensorRT 11.5 strongly-typed INT8 graph optimization, and a multi-worker asynchronous streaming pipeline verified under **AddressSanitizer (ASan)** and **NVIDIA Nsight Systems (`nsys`)**.
+A self-contained engineering **C++17 / CUDA** object detection inference SDK built for high-resolution (`640×640` / `384×384`) NMS-free YOLOv10s power-line inspection deployment. Designed around strict **RAII** resource ownership, a unified dual-backend abstraction (`TensorRTEngine` + `OrtEngine`), fused CUDA preprocessing, TensorRT 11.5 strongly-typed INT8 graph optimization, and a multi-worker asynchronous streaming pipeline checked under **AddressSanitizer (ASan)** and profiled with **NVIDIA Nsight Systems (`nsys`)**.
+
+## Scope & Limitations
+
+- **What this repository contains**: The C++17 / CUDA inference runtime (`TensorRTEngine` and `OrtEngine` SDK library, `cli_eval`, `cli_stream`, and the asynchronous streaming pipeline). It does **not** include model training code, ONNX export or INT8 quantization/calibration scripts, serialized TensorRT `.engine` files, model weights, or datasets.
+- **Evaluation scope**: Reported measurements cover `YOLOv10s` on `InsPLAD-det` (`384×384` / `640×640` inputs), single-GPU `RTX 3090` (`sm_86`), and single-process execution.
+- **Non-goals**: This is not a general-purpose inference serving platform. It does not provide multi-model management, request scheduling/QoS, or a serving/RPC layer, and makes no claim of being production-ready or meeting any production SLA.
+- **Environment dependence**: All performance numbers are measured under the specific hardware and software environment listed below and do not represent expected performance on other GPUs or software versions.
 
 ---
 
@@ -82,15 +89,24 @@ cmake -S . -B build_asan \
 cmake --build build_asan -j
 ```
 
-**Verified ASan Lifecycle Results (`0` leaks, `0` out-of-bounds, `0` use-after-free)**:
-- `OrtEngine` (`ASAN_OPTIONS=detect_leaks=1:halt_on_error=1`, 5 images): **PASS** (`total_dets=5`, 0 leaks).
-- `TensorRTEngine` (`ASAN_OPTIONS=protect_shadow_gap=0:detect_leaks=0:halt_on_error=1`, 10 images): **PASS** (`total_dets=11`).
-- `AsyncStreamPipeline` (20 frames, 4 CPU decode workers + 2 GPU slots, sync & async): **PASS** (`dets=43/43`, 100% consistent).
+**ASan / LSan Check Results (Scoped by Case)**:
+- `OrtEngine` (`ASAN_OPTIONS=detect_leaks=1:halt_on_error=1`, 5 images): **PASS** (`total_dets=5`; LSan enabled, no ASan memory errors or LSan-reported leaks observed in this run).
+- `TensorRTEngine` (`ASAN_OPTIONS=protect_shadow_gap=0:detect_leaks=0:halt_on_error=1`, 10 images): **PASS** (`total_dets=11`). Note that LSan is disabled (`detect_leaks=0`) in this run, so this result only indicates that no ASan-reported memory safety errors were observed; it does **not** prove that this code path is free of memory leaks.
+- `AsyncStreamPipeline` (20 frames, 4 CPU decode workers + 2 GPU slots, sync & async, `ASAN_OPTIONS=protect_shadow_gap=0:detect_leaks=0:halt_on_error=1`): **PASS** (`dets=43/43`, 100% consistent; LSan disabled due to CUDA VA shadow-gap conflict, so host memory safety is checked without leak proof).
+- *Host vs. GPU scope*: ASan/LSan only checks host-side memory behavior and does not verify GPU-side memory safety (CUDA-side checking with `compute-sanitizer` is planned as future work).
 - *Note*: ASan caught a real `heap-use-after-free` during bring-up caused by calling `.GetTensorTypeAndShapeInfo()` on a temporary `Ort::TypeInfo` rvalue; fixed by binding `Ort::TypeInfo` to a named local variable before querying tensor shape.
 
 ---
 
 ## 3. Benchmarks (RTX 3090, `YOLOv10s@640`, InsPLAD-det)
+
+**Measurement notes**:
+- **Accuracy metric**: Table 3.1 reports COCO `mAP@0.50:0.95` (`Val AP (%)`) and the macro-average `mAP@0.50:0.95` across 7 small-hardware classes (`7-Class SmallHW AP (%)`), evaluated with official `pycocotools` on all 2,626 `InsPLAD-det` validation images (6,324 instances).
+- **Table 3.1 vs. Table 3.2**: Table 3.1 (single-engine `bs=1` pure GPU latency) and Table 3.2 (dynamic-batch throughput and per-frame P50) come from separate `trtexec` runs; numbers from one table should not be directly inverted to derive the other.
+- **Timing boundaries & loop configuration**:
+  - **Tables 3.1 & 3.2 (`trtexec`)**: Measured with `--warmUp=2000 --iterations=300 --duration=0` (pure GPU compute time only; excludes disk I/O, JPEG decode, H2D/D2H transfers, preprocessing, and postprocessing; GPU clocks were not manually locked via `nvidia-smi -lgc`).
+  - **Table 3.3 (`cli_eval` E2E P50)**: Single-image end-to-end latency on in-memory frames (includes H2D, fused CUDA preprocess, TensorRT `enqueueV3`, D2H, and CPU box decode; excludes disk JPEG decode).
+  - **Table 3.4 (`cli_stream`, 300 frames)**: Wall-clock throughput (`1000 * frames / wall_ms`) after slot warmup. `Disk JPEG` includes disk read, CPU `cv::imread`, pinned-buffer `std::memcpy`, H2D, fused CUDA preprocess, TRT inference, D2H, and CPU box decode; `In-Memory` preloads decoded `cv::Mat` frames before timing (excluding disk read and JPEG decode).
 
 ### 3.1 TensorRT 11.5 Strongly-Typed INT8 & Reformat Elimination (`bs=1`)
 By stripping redundant Conv-output Q/DQ before non-weighted SiLU (`Opt-A`) and unifying 14 `C2f`/`Neck` `Concat` branch quantization scales to `max(branch_scales)` (`Opt-B`), TensorRT 11.5 eliminates 20 `NC/32HW32` Reformat copies and achieves **sub-millisecond GPU latency at `bs=1`**, outperforming `640 FP16` even in the launch-bound regime:
@@ -122,7 +138,7 @@ By stripping redundant Conv-output Q/DQ before non-weighted SiLU (`Opt-A`) and u
 ### 3.4 Multi-Worker Async Streaming & Nsight Systems (`nsys`) Timeline (`1920×1080`, 300 Frames)
 Adding a configurable multi-worker CPU JPEG decode pool (`--decode-workers N`) removes the single-threaded JPEG decode bottleneck (`~36–40 FPS`), scaling `640 INT8 Opt-B` disk-stream throughput by **4.41×** with **100% identical detection counts (`649/649`)**:
 
-| Mode (`640 INT8 Opt-B`, 300 Frames) | Workers / Slots | Throughput (FPS) | Speedup vs Sync | CUDA Event GPU Busy | Stage Overlap | Peak VRAM (MiB) |
+| Mode (`640 INT8 Opt-B`, 300 Frames) | Workers / Slots | Throughput (FPS) | Speedup vs Sync | Σ CUDA Event / wall (%) | Stage Overlap | Peak VRAM (MiB) |
 |---|---|---:|---:|---:|---:|---:|
 | Sync Disk JPEG | 1T / 1S | 36.13 | 1.00× | 12.28% | 0.97× | 1,389.5 |
 | Async Disk JPEG | 1W / 2S | 40.45 | 1.12× | 17.02% | 1.17× | 1,389.5 |
@@ -132,9 +148,11 @@ Adding a configurable multi-worker CPU JPEG decode pool (`--decode-workers N`) r
 | Sync In-Memory Frames | 1T / 1S | 253.36 | 1.00× | 81.81% | 0.82× | 1,389.5 |
 | **Async In-Memory Frames** | **1W / 2S** | **338.94** | **1.34×** | **116.11%** (2-stream overlap) | **1.16×** | **1,389.5** |
 
+*Note*: `Σ CUDA Event / wall (%)` is the sum of per-slot CUDA event durations divided by wall-clock time. It is an event-overlap metric rather than GPU hardware utilization; when two slots overlap across streams, this value can exceed `100%`.
+
 **Nsight Systems (`nsys 2026.5.2`) Hardware Trace Confirmation**:
 - **Disk JPEG Stream (60 frames)**: `nsys` GPU active time `(Kernel + Memcpy) / Wall` rises **3.37×** from `6.10%` (Sync, GPU idle `93.90%`) to **`20.58%`** (Async 4W+2S, `111.23 FPS` vs `37.17 FPS`).
-- **In-Memory Stream (100 frames)**: `nsys` GPU active time rises from `37.05%` (Sync, `247.02 FPS`) to **`43.89%`** (Async 2S, `277.51 FPS`), while dual-slot CUDA Event occupancy reaches `100.08%`, confirming concurrent H2D DMA and TensorRT kernel overlap across streams.
+- **In-Memory Stream (100 frames)**: `nsys` GPU active time rises from `37.05%` (Sync, `247.02 FPS`) to **`43.89%`** (Async 2S, `277.51 FPS`), while the same event-sum / wall metric reaches `100.08%`, confirming concurrent H2D DMA and TensorRT kernel overlap across streams.
 
 ---
 
@@ -153,3 +171,10 @@ Adding a configurable multi-worker CPU JPEG decode pool (`--decode-workers N`) r
 ./build/cli_stream --engine path/to/model_optB.engine \
   --eval-list val_manifest.tsv --mode async --slots 2 --decode-workers 4 --conf 0.25
 ```
+
+---
+
+## Reproducibility
+
+- **Current repository state**: This repository provides the C++17 / CUDA SDK source code, CMake build steps, and CLI usage examples. It does **not** currently include raw benchmark logs, automated test cases, model files, serialized TensorRT `.engine` files, or quantization/calibration scripts, so the reported numbers are not one-click reproducible from this repository alone.
+- **Planned additions**: Future work includes adding sanitized benchmark logs under `docs/results/` and automated unit/regression tests under `tests/`.
