@@ -1,0 +1,8 @@
+build/
+build_asan/
+third_party/
+*.engine
+*.onnx
+*.nsys-rep
+*.sqlite
+*.json
